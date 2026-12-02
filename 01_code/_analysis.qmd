@@ -1,0 +1,446 @@
+---
+title: Data Analysis
+author: "Author Name"
+format: html
+---
+
+## Setup
+
+```{r}
+library(tidyverse)
+library(mgcv)
+library(coolorrr)
+set_palette()
+set_theme()
+library(sjPlot)
+library(here)
+library(estimatr)
+library(socsci)
+saveit <- function(nam, ht = 4, wd = 6) {
+  ggsave(here("03_output", nam),
+         height = ht,
+         width = wd,
+         dpi = 500)
+}
+```
+
+## Data
+
+```{r}
+dt <- read_csv(here("02_data", "analysis_data.csv"))
+```
+
+## Exploration
+
+Check the correlation of components with composites ties and need:
+
+```{r}
+## need
+with(
+  dt,
+  cor(cbind(need, income = log(gdp_pc_usd), 
+      pop = log(pop_millions),
+      freedom,
+      civil_war,
+      deaths = asinh(disaster_deaths)))
+)
+## ties
+with(
+  dt,
+  cor(cbind(ties, trade = asinh(trade_usd_millions),
+            distance = log(distance_km),
+            ally,
+            colonial_tie))
+)
+```
+
+The results check out and are consistent with Williams (2024).
+
+## Descriptive Figures
+
+Check the distribution of the measures:
+
+```{r}
+#| fig-height: 4
+#| fig-width: 6
+dt |>
+  pivot_longer(
+    c(ties, need)
+  ) |>
+  mutate(
+    name = str_to_title(name)
+  ) |>
+  ggplot() +
+  aes(value) +
+  geom_histogram() +
+  facet_wrap(~ name) +
+  scale_y_continuous(
+    labels = NULL
+  ) +
+  labs(
+    x = NULL,
+    y = NULL
+  )
+```
+
+## Statistical Analysis
+
+Fitting the baseline models:
+
+```{r}
+## full linear model with components
+lm_robust(
+  asinh(oda_usd_millions) ~ 
+    ## need components
+    log(gdp_pc_usd) +
+    log(pop_millions) +
+    asinh(disaster_deaths) +
+    civil_war +
+    freedom +
+    ## tie components
+    asinh(trade_usd_millions) +
+    log(distance_km) +
+    ally +
+    colonial_tie,
+  data = dt,
+  fixed_effects = ~ ccode1 + year,
+  se_type = "stata",
+  clusters = ccode1 * 1000 + ccode2
+) -> mod1
+
+## full linear model with composites
+lm_robust(
+  asinh(oda_usd_millions) ~
+    need + ties,
+  data = dt,
+  fixed_effects = ~ ccode1 + year,
+  clusters = ccode1 * 1000 + ccode2
+) -> mod2
+
+## full linear model with composites interacted
+lm_robust(
+  asinh(oda_usd_millions) ~
+    need * ties,
+  data = dt,
+  fixed_effects = ~ ccode1 + year,
+  clusters = ccode1 * 1000 + ccode2
+) -> mod3
+```
+
+Fitting the models by period:
+
+```{r}
+dt |>
+  mutate(
+    period = frcode(
+      year < 1992 ~ "Cold War",
+      year %in% 1992:2000 ~ "Inter-war",
+      year %in% 2001:2013 ~ "War on Terror",
+      TRUE ~ "Post-Terror"
+    )
+  ) -> dt
+
+dt |>
+  group_split(period) |>
+  map(
+    ~ lm_robust(
+      asinh(oda_usd_millions) ~ ties * need,
+      data = .x |> mutate(
+        ties = ties - mean(ties),
+        need = need - mean(need)
+      ),
+      fixed_effects = ccode1 + year,
+      se_type = "stata",
+      clusters = ccode1 * 1000 + ccode2
+    ) |>
+      tidy() |>
+      mutate(
+        period = .x$period |> unique()
+      )
+  ) -> period_mods
+```
+
+```{r}
+#| fig-height: 4
+#| fig-width: 6
+
+period_mods |>
+  bind_rows() |>
+  ggplot() +
+  aes(
+    x = estimate, 
+    xmin = conf.low, 
+    xmax = conf.high, 
+    y = term, 
+    color = period
+  ) +
+  geom_pointrange(
+    position = position_dodge(-.5) 
+  ) +
+  geom_vline(
+    xintercept = 0
+  ) +
+  ggpal() +
+  labs(
+    x = "Estimate (95% CI)",
+    y = NULL,
+    color = NULL
+  ) +
+  scale_y_discrete(
+    labels = c(
+      expression(tau),
+      expression(nu),
+      expression(tau%*%nu)
+    )
+  )
+```
+
+
+Fitting the models by period, and including only the top 5 donors:
+
+```{r}
+dt |>
+  filter(
+    ccode1 %in% c(2, 740, 255, 200, 220)
+  ) |>
+  group_split(period) |>
+  map(
+    ~ lm_robust(
+      asinh(oda_usd_millions) ~ ties * need,
+      data = .x |> mutate(
+        ties = ties - mean(ties),
+        need = need - mean(need)
+      ),
+      fixed_effects = ~ ccode1 + year,
+      se_type = "stata",
+      clusters = ccode1 * 1000 + ccode2
+    ) |>
+      tidy() |>
+      mutate(
+        period = .x$period |> unique()
+      )
+  ) -> period_mods_top5
+```
+
+
+```{r}
+#| fig-height: 4
+#| fig-width: 6
+
+period_mods_top5 |>
+  bind_rows() |>
+  filter(term != "(Intercept)") |>
+  ggplot() +
+  aes(
+    x = estimate, 
+    xmin = conf.low, 
+    xmax = conf.high, 
+    y = term, 
+    color = period
+  ) +
+  geom_pointrange(
+    position = position_dodge(-.5) 
+  ) +
+  geom_vline(
+    xintercept = 0
+  ) +
+  ggpal() +
+  labs(
+    x = "Estimate (95% CI)",
+    y = NULL,
+    color = NULL
+  ) +
+  scale_y_discrete(
+    labels = c(
+      expression(tau),
+      expression(nu),
+      expression(tau%*%nu)
+    )
+  )
+```
+
+
+Let's repeat the above, but by year.
+
+First, the full data:
+
+```{r}
+dt |>
+  group_split(year) |>
+  map(
+    ~ lm_robust(
+      asinh(oda_usd_millions) ~ ties * need,
+      data = .x |> mutate(
+        ties = ties - mean(ties),
+        need = need - mean(need)
+      ),
+      fixed_effects = ccode1,
+      se_type = "stata"
+    ) |>
+      tidy() |>
+      mutate(
+        year = .x$year |> unique()
+      )
+  ) -> year_mods
+```
+
+```{r}
+#| fig-height: 4
+#| fig-width: 6
+
+year_mods |>
+  bind_rows() |>
+  ggplot() +
+  aes(
+    x = year,
+    y = estimate,
+    ymin = conf.low,
+    ymax = conf.high
+  ) +
+  geom_point(
+    position = position_dodge(-.5) 
+  ) +
+  geom_line() +
+  geom_ribbon(
+    alpha = .5
+  ) +
+  geom_hline(
+    yintercept = 0
+  ) +
+  facet_wrap(~ term) +
+  ggpal() +
+  labs(
+    y = "Estimate (95% CI)",
+    x = "Year",
+    color = NULL
+  ) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+saveit("_fig_ties_need_model_by_year.png")
+```
+
+
+Now the top 5 donors:
+
+```{r}
+dt |>
+  filter(
+    ccode1 %in% c(2, 740, 255, 200, 220)
+  ) |>
+  group_split(year) |>
+  map(
+    ~ lm_robust(
+      asinh(oda_usd_millions) ~ ties * need,
+      data = .x |> mutate(
+        ties = ties - mean(ties),
+        need = need - mean(need)
+      ),
+      fixed_effects = ccode1,
+      se_type = "stata"
+    ) |>
+      tidy() |>
+      mutate(
+        year = .x$year |> unique()
+      )
+  ) -> year_mods_top5
+```
+
+```{r}
+#| fig-height: 4
+#| fig-width: 6
+
+year_mods_top5 |>
+  bind_rows() |>
+  ggplot() +
+  aes(
+    x = year,
+    y = estimate,
+    ymin = conf.low,
+    ymax = conf.high
+  ) +
+  geom_point(
+    position = position_dodge(-.5) 
+  ) +
+  geom_line() +
+  geom_ribbon(
+    alpha = .5
+  ) +
+  geom_hline(
+    yintercept = 0
+  ) +
+  facet_wrap(~ term) +
+  ggpal() +
+  labs(
+    y = "Estimate (95% CI)",
+    x = "Year",
+    color = NULL
+  ) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+saveit("_fig_ties_need_top5_model_by_year.png")
+```
+
+
+Now just the US:
+
+```{r}
+dt |>
+  filter(
+    ccode1 == 2
+  ) |>
+  group_split(year) |>
+  map(
+    ~ lm_robust(
+      asinh(oda_usd_millions) ~ ties * need,
+      data = .x |> mutate(
+        ties = ties - mean(ties),
+        need = need - mean(need)
+      ),
+      fixed_effects = ccode1,
+      se_type = "stata"
+    ) |>
+      tidy() |>
+      mutate(
+        year = .x$year |> unique()
+      )
+  ) -> year_mods_usa
+```
+
+```{r}
+#| fig-height: 4
+#| fig-width: 6
+
+year_mods_usa |>
+  bind_rows() |>
+  ggplot() +
+  aes(
+    x = year,
+    y = estimate,
+    ymin = conf.low,
+    ymax = conf.high
+  ) +
+  geom_point(
+    position = position_dodge(-.5) 
+  ) +
+  geom_line() +
+  geom_ribbon(
+    alpha = .5
+  ) +
+  geom_hline(
+    yintercept = 0
+  ) +
+  facet_wrap(~ term) +
+  ggpal() +
+  labs(
+    y = "Estimate (95% CI)",
+    x = "Year",
+    color = NULL
+  ) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+```
+
+

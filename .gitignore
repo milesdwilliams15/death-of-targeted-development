@@ -1,0 +1,6 @@
+.Rproj.user
+.Rhistory
+.RData
+.Ruserdata
+02_data/*.csv
+02_data/imts_by_year/

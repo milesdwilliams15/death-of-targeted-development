@@ -1,0 +1,473 @@
+---
+title: Clean Data
+author: "Author Name"
+format: html
+---
+
+## Setup
+
+```{r}
+library(tidyverse)
+library(here)
+```
+
+## Data
+
+OECD DAC2A: ODA disbursements by donor and recipient, in millions of constant
+2024 USD (`UNIT_MULT = 6`, `BASE_PER = 2024`). Downloaded from the OECD SDMX API
+only if the file is not already in `02_data/`.
+
+```{r}
+oda_path <- here("02_data", "oecd_dac2a_oda_donor_recipient.csv")
+
+if (!file.exists(oda_path)) {
+  oda_url <- paste0(
+    "https://sdmx.oecd.org/public/rest/data/",
+    "OECD.DCD.FSD,DSD_DAC2@DF_DAC2A,1.5/",
+    "..206.USD.Q?format=csvfilewithlabels"
+  )
+  options(timeout = 600)
+  download.file(oda_url, oda_path, mode = "wb", quiet = TRUE)
+}
+
+oda_raw <- read_csv(oda_path, show_col_types = FALSE)
+
+# Keep the code and label columns that identify each observation
+oda <- oda_raw |>
+  select(
+    donor_code = DONOR, donor = Donor,
+    recipient_code = RECIPIENT, recipient = Recipient,
+    year = TIME_PERIOD, oda_usd_millions = OBS_VALUE
+  )
+
+glimpse(oda)
+```
+
+Build the universe of directed donor-recipient-year observations (COW system
+membership) and merge the aid data into it. Donors and recipients with no COW
+code (aggregates, multilaterals, non-sovereign territories) drop out here.
+Kosovo (`XKV`) is not in `countrycode`'s ISO3 to COW mapping, so it is matched
+by hand.
+
+```{r}
+library(peacesciencer)
+library(countrycode)
+
+universe <- create_dyadyears(
+  directed = TRUE, subset_years = min(oda$year):max(oda$year), system = "cow"
+)
+
+oda_cow <- oda |>
+  mutate(
+    ccode1 = countrycode(donor_code, "iso3c", "cown",
+                         custom_match = c(XKV = 347), warn = FALSE),
+    ccode2 = countrycode(recipient_code, "iso3c", "cown",
+                         custom_match = c(XKV = 347), warn = FALSE)
+  ) |>
+  filter(!is.na(ccode1), !is.na(ccode2)) |>
+  select(ccode1, ccode2, year, oda_usd_millions)
+
+dat <- universe |>
+  left_join(oda_cow, by = c("ccode1", "ccode2", "year")) |>
+  mutate(oda_usd_millions = pmax(replace_na(oda_usd_millions, 0), 0))
+
+# Aid rows with no matching dyad-year in the universe
+anti_join(oda_cow, universe, by = c("ccode1", "ccode2", "year")) |> nrow()
+
+# Filter the data so that the universe is only valid donor-recipient pairs
+dat <- dat |>
+  group_by(ccode1, year) |>
+  mutate(
+    valid_donor = sum(oda_usd_millions) > 0
+  ) |>
+  group_by(ccode2, year) |>
+  mutate(
+    valid_recipient = sum(oda_usd_millions) > 0
+  ) |>
+  ungroup() |>
+  filter(valid_donor, valid_recipient)
+```
+
+## Recipient covariates
+
+Natural disaster deaths come from EM-DAT (CRED / UCLouvain), as processed by
+Our World in Data. Country-years with no recorded disaster are absent from the
+file and are treated as 0 deaths below.
+
+```{r}
+disaster_path <- here("02_data", "owid_emdat_natural_disaster_deaths.csv")
+
+if (!file.exists(disaster_path)) {
+  disaster_url <- paste0(
+    "https://ourworldindata.org/grapher/natural-disasters-deaths.csv",
+    "?v=1&csvType=full&useColumnShortNames=false"
+  )
+  download.file(
+    disaster_url, disaster_path, mode = "wb", quiet = TRUE,
+    headers = c("User-Agent" = "Our World In Data data fetch/1.0")
+  )
+}
+
+disasters <- read_csv(disaster_path, show_col_types = FALSE) |>
+  transmute(
+    ccode2 = countrycode(Code, "iso3c", "cown",
+                         custom_match = c(XKX = 347, XKV = 347), warn = FALSE),
+    year = Year,
+    disaster_deaths = `All disasters`
+  ) |>
+  filter(!is.na(ccode2))
+```
+
+GDP per capita (real, USD) and population (millions) come from the Global Macro
+Database. The USD series is used because the local-currency series is not
+comparable across countries.
+
+```{r}
+library(globalmacrodata)
+
+gdp_pop <- gmd(variables = c("rGDP_pc_USD", "pop")) |>
+  transmute(
+    ccode2 = countrycode(ISO3, "iso3c", "cown",
+                         custom_match = c(XKX = 347, XKV = 347), warn = FALSE),
+    year,
+    gdp_pc_usd = rGDP_pc_USD,
+    pop_millions = pop
+  ) |>
+  filter(!is.na(ccode2))
+```
+
+Civil war is an indicator for an ongoing intrastate conflict (including
+internationalized intrastate) with at least 1,000 battle-related deaths in the
+year (UCDP/PRIO Armed Conflict Data via `peacesciencer`). The data use the
+Gleditsch-Ward system, so they are converted to COW codes. Where several GW
+states share a COW code, the indicator is the maximum across them.
+
+```{r}
+civil_war <- create_stateyears(
+  system = "gw", subset_years = min(oda$year):max(oda$year)
+) |>
+  add_ucdp_acd(type = c("intrastate", "II"), only_wars = FALSE) |>
+  add_ccode_to_gw() |>
+  filter(!is.na(ccode)) |>
+  rename(ccode2 = ccode) |>
+  summarise(civil_war = max(ucdpongoing), .by = c(ccode2, year))
+```
+
+Political rights and civil liberties are Freedom House scores from the
+`democracyData` package (installed from GitHub with
+`remotes::install_github("xmarquez/democracyData")`). Both run from 1 (most
+free) to 7 (least free). Coverage starts in 1972. Rows with missing scores are
+dropped because they otherwise duplicate COW codes for states that split or
+merged.
+
+```{r}
+library(democracyData)
+
+liberties <- fh |>
+  filter(!is.na(cown), !is.na(pr), !is.na(cl)) |>
+  transmute(
+    ccode2 = cown, year,
+    political_rights = pr,
+    civil_liberties = cl
+  )
+```
+
+Merge the recipient covariates into the dyad-year data. Missing civil war and
+disaster deaths are set to 0. Missing GDP, population, and Freedom House values
+are left as `NA`.
+
+```{r}
+dat <- dat |>
+  left_join(gdp_pop, by = c("ccode2", "year")) |>
+  left_join(civil_war, by = c("ccode2", "year")) |>
+  left_join(disasters, by = c("ccode2", "year")) |>
+  left_join(liberties, by = c("ccode2", "year")) |>
+  mutate(
+    civil_war = replace_na(civil_war, 0),
+    disaster_deaths = replace_na(disaster_deaths, 0),
+    fh_score = political_rights + civil_liberties,
+    freedom = max(fh_score, na.rm = TRUE) - fh_score
+  )
+```
+
+## Bilateral covariates
+
+Alliances come from ATOP (v5.1 via `peacesciencer`), which ends in 2018. The
+2018 alliance status is carried forward to 2019-2024. Distance is the distance
+between capitals in kilometers (`peacesciencer`), which is available through
+2024.
+
+```{r}
+bilateral <- create_dyadyears(
+  directed = TRUE, subset_years = min(oda$year):max(oda$year), system = "cow"
+) |>
+  add_atop_alliance() |>
+  add_capital_distance() |>
+  select(ccode1, ccode2, year, atop_alliance, capdist)
+
+atop_2018 <- bilateral |>
+  filter(year == 2018) |>
+  select(ccode1, ccode2, atop_2018 = atop_alliance)
+
+bilateral <- bilateral |>
+  left_join(atop_2018, by = c("ccode1", "ccode2")) |>
+  mutate(
+    ally = if_else(year > 2018, atop_2018, atop_alliance),
+    ally = replace_na(ally, 0)
+  ) |>
+  select(ccode1, ccode2, year, ally, distance_km = capdist)
+```
+
+Colonial ties come from the CEPII Gravity database (v202211), the
+`col_dep_ever` variable: 1 if one country ever colonized the other. The
+download is large (about 120 MB), so only the country-pair indicator is saved
+to `02_data/`. The coding is not always symmetric across the two directions of
+a pair, so a pair counts as colonial if either direction is coded 1.
+
+```{r}
+colony_path <- here("02_data", "cepii_gravity_colonial_ties.csv")
+
+if (!file.exists(colony_path)) {
+  gravity_zip <- tempfile(fileext = ".zip")
+  options(timeout = 3600)
+  download.file(
+    "https://www.cepii.fr/DATA_DOWNLOAD/gravity/data/Gravity_rds_V202211.zip",
+    gravity_zip, mode = "wb", quiet = TRUE
+  )
+  unzip(gravity_zip, files = "Gravity_V202211.rds", exdir = tempdir())
+  readRDS(file.path(tempdir(), "Gravity_V202211.rds")) |>
+    summarise(
+      colonial_tie = max(coalesce(col_dep_ever, 0)),
+      .by = c(iso3_o, iso3_d)
+    ) |>
+    write_csv(colony_path)
+}
+
+colonial_ties <- read_csv(colony_path, show_col_types = FALSE) |>
+  mutate(
+    ccode1 = countrycode(iso3_o, "iso3c", "cown",
+                         custom_match = c(XKX = 347, XKV = 347), warn = FALSE),
+    ccode2 = countrycode(iso3_d, "iso3c", "cown",
+                         custom_match = c(XKX = 347, XKV = 347), warn = FALSE)
+  ) |>
+  filter(!is.na(ccode1), !is.na(ccode2)) |>
+  select(ccode1, ccode2, colonial_tie)
+
+# Make the indicator symmetric and unique by pair
+colonial_ties <- bind_rows(
+  colonial_ties,
+  rename(colonial_ties, ccode1 = ccode2, ccode2 = ccode1)
+) |>
+  summarise(colonial_tie = max(colonial_tie), .by = c(ccode1, ccode2))
+```
+
+Merge the bilateral covariates into the dyad-year data.
+
+```{r}
+dat <- dat |>
+  left_join(bilateral, by = c("ccode1", "ccode2", "year")) |>
+  left_join(colonial_ties, by = c("ccode1", "ccode2")) |>
+  mutate(colonial_tie = replace_na(colonial_tie, 0))
+```
+
+## Bilateral trade
+
+Total bilateral trade comes from the IMF's International Trade in Goods by
+partner country (IMTS, formerly DOTS; dataflow `IMF.STA:IMTS`), annual,
+1960-2024. The data are pulled from the IMF SDMX API (`rsdmx` can read this
+endpoint, but parsing the full dataset with it took minutes per year, so the
+API's SDMX-CSV output is used instead). One file per year is cached in
+`02_data/imts_by_year/`, so an interrupted download resumes where it stopped.
+
+```{r}
+imts_dir <- here("02_data", "imts_by_year")
+dir.create(imts_dir, showWarnings = FALSE)
+
+get_imts_year <- function(y) {
+  path <- file.path(imts_dir, paste0("imts_", y, ".csv"))
+  if (!file.exists(path)) {
+    url <- paste0(
+      "https://api.imf.org/external/sdmx/2.1/data/IMF.STA,IMTS,1.0.0/",
+      ".XG_FOB_USD+MG_CIF_USD..A?startPeriod=", y, "&endPeriod=", y
+    )
+    tmp <- tempfile(fileext = ".csv")
+    download.file(
+      url, tmp, mode = "wb", quiet = TRUE, method = "libcurl",
+      headers = c(Accept = "application/vnd.sdmx.data+csv")
+    )
+    read_csv(
+      tmp, show_col_types = FALSE, progress = FALSE,
+      col_select = c(COUNTRY, INDICATOR, COUNTERPART_COUNTRY, TIME_PERIOD,
+                     OBS_VALUE)
+    ) |>
+      filter(!is.na(OBS_VALUE)) |>
+      write_csv(path, progress = FALSE)
+    unlink(tmp)
+  }
+}
+
+# The full download takes roughly 15 minutes the first time
+walk(min(oda$year):max(oda$year), get_imts_year)
+```
+
+Each country reports its exports (FOB) to and imports (CIF) from each partner
+in current USD. Country codes are converted to COW codes; IMF aggregates have
+no COW code and drop out, and a few historical codes (USSR, Yugoslavia,
+Czechoslovakia, East Germany, and the two Yemens) are matched by hand. Where
+two codes map to the same COW code in one year (for example USSR and Russia),
+the larger value is kept.
+
+A pair's total trade is exports plus imports as reported by each side. Because
+the two sides' reports often disagree, the dyad value is the mean of the two
+reports (or the one report if only one side reports). The measure is
+symmetric, in millions of current USD.
+
+```{r}
+imts_codes <- c(XKX = 347, CSK = 315, SUN = 365, YUG = 345, DDR = 265,
+                YAR = 678, YMD = 680)
+
+imts <- list.files(imts_dir, full.names = TRUE) |>
+  read_csv(show_col_types = FALSE, progress = FALSE) |>
+  mutate(
+    ccode1 = countrycode(COUNTRY, "iso3c", "cown",
+                         custom_match = imts_codes, warn = FALSE),
+    ccode2 = countrycode(COUNTERPART_COUNTRY, "iso3c", "cown",
+                         custom_match = imts_codes, warn = FALSE),
+    year = TIME_PERIOD
+  ) |>
+  filter(!is.na(ccode1), !is.na(ccode2), ccode1 != ccode2)
+
+# Total trade as reported by each country
+reported <- imts |>
+  summarise(flow = max(OBS_VALUE), .by = c(ccode1, ccode2, year, INDICATOR)) |>
+  summarise(total = sum(flow), .by = c(ccode1, ccode2, year))
+
+# Symmetric dyad totals, in millions of USD
+trade_pairs <- reported |>
+  mutate(a = pmin(ccode1, ccode2), b = pmax(ccode1, ccode2)) |>
+  summarise(trade_usd_millions = mean(total) / 1e6, .by = c(a, b, year))
+
+trade <- bind_rows(
+  rename(trade_pairs, ccode1 = a, ccode2 = b),
+  rename(trade_pairs, ccode1 = b, ccode2 = a)
+)
+
+# Country-years with any IMF trade report
+reporters <- distinct(reported, ccode = ccode1, year)
+```
+
+A dyad-year with no recorded trade is set to 0 if at least one of the two
+countries reports to the IMF that year, since the absence then indicates no
+(or negligible) trade. It is left as `NA` if neither country reports.
+
+```{r}
+dat <- dat |>
+  left_join(trade, by = c("ccode1", "ccode2", "year")) |>
+  left_join(mutate(reporters, rep1 = TRUE),
+            by = c("ccode1" = "ccode", "year")) |>
+  left_join(mutate(reporters, rep2 = TRUE),
+            by = c("ccode2" = "ccode", "year")) |>
+  mutate(
+    trade_usd_millions = case_when(
+      !is.na(trade_usd_millions) ~ trade_usd_millions,
+      rep1 %in% TRUE | rep2 %in% TRUE ~ 0
+    )
+  ) |>
+  select(-rep1, -rep2)
+```
+
+
+## Filter > 1971 and impute missing data
+
+```{r}
+dat <- filter(dat, year > 1971)
+
+library(missRanger)
+
+imp <- missRanger(
+    dat,
+    formula = gdp_pc_usd + freedom + trade_usd_millions ~ .,
+    pmm.k = 5,       
+    num.trees = 200,
+    seed = 42
+  )
+```
+
+
+
+## Create ties and need measures
+
+Measurement strategy from Williams (2024).
+
+```{r}
+# Make the helper function to compute the SSC measure of donor-recipient
+# ties and recipient need.
+
+# A simple function to convert values to z-scores
+stand <- function(x) (x - mean(x)) / sd(x)
+
+# The objective function
+hat_Z <- function(X, w) {
+  # standardize values
+  X <- apply(X, 2, function(x) stand(x))
+  
+  # the linear combination
+  Z <- X %*% w
+  
+  # the the squared covariances
+  covs.sqrd <- apply(X, 2, function(x) cov(x, Z)^2)
+  
+  # return the negative of the sum of the squared covariances
+  opt <- -sum(covs.sqrd)
+  return(opt)
+}
+
+# Function that executes numerical optimizer for
+# the SSC objective.
+find_Z <- function(X) {
+  out <- optim(
+    fn = hat_Z,
+    par = rep(0, len = ncol(X)),
+    X = X
+  )
+  Z <- X %*% out$par
+  Z <- stand(Z)
+  return(Z)
+}
+
+# Create the SSC derived measures of ties and need and add to the
+# analysis dataset.
+imp <- imp |>
+  mutate(
+    ties = find_Z(
+      cbind(log(distance_km), 
+            asinh(trade_usd_millions), 
+            colonial_tie, 
+            ally)
+    ),
+    need = find_Z(
+      cbind(log(gdp_pc_usd), 
+            log(pop_millions), 
+            asinh(disaster_deaths), 
+            civil_war, 
+            freedom)
+    )
+  ) 
+
+## ties and need are treated as matrices
+imp$ties <- imp$ties[,1]
+imp$need <- imp$need[,1]
+```
+
+
+
+## Save
+
+```{r}
+write_csv(
+  imp,
+  here("02_data", "analysis_data.csv")
+)
+```
+
+      
